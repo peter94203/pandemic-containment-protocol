@@ -9,9 +9,9 @@
   overlay.className = 'decision'; overlay.style.position = 'fixed'; overlay.style.inset = '8vh 7vw'; overlay.style.zIndex = '9'; overlay.style.overflow = 'auto'; overlay.hidden = true;
   document.body.appendChild(overlay);
   async function request(path, body) { const r = await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); const d = await r.json(); if(!r.ok) throw Error(d.error); return d; }
-  const events = new EventSource('/events');
+  const events = sharedEvents();
   events.onmessage = async (event) => {
-    const state = JSON.parse(event.data); const playerId = localStorage.getItem('pandemic-player-id');
+    const state = JSON.parse(event.data); const playerId = sessionStorage.getItem('pandemic-player-id');
     if (!playerId || state.phase !== 'identity') { if (shown) overlay.hidden = true; return; }
     try { const info = await request('/api/identity',{playerId}); shown = true; overlay.hidden = false;
       overlay.innerHTML = `<p class="eyebrow">身份確認</p><h2>${info.faction==='evil'?'非法研究集團':'公共衛生陣營'}</h2><p>你的身份：<b>${info.role}</b></p>${info.crown==='chief-auditor'?'<p class="crown">你同時是公開身份「防疫督察」：公共衛生陣營已對全場確認。你的每次舉報提供 2 點檢舉紀錄。</p>':''}${info.crown==='records-manipulator'?'<p class="crown">你同時是「內部接應者」：可對其他未公開非法研究集團成員使用滅證行動，移除 2 點檢舉紀錄；使用後須間隔兩個大回合。</p>':''}<p>${descriptions[info.role] || '請善用你的身份能力。'}</p>${info.allies.length?`<p>你的非法研究集團同伴：${info.allies.join('、')}${info.evilLeader?`；${info.evilLeader.name} 是${info.evilLeader.title}`:''}</p>`:''}<p>${info.confirmed?'身份已確認，等待其他玩家。':'請確認你已閱讀身份與能力。'}</p>${info.confirmed?'': '<button class="btn" id="identityConfirm">我已確認身份</button>'}`;

@@ -60,7 +60,7 @@ function shuffle(items) {
 function buildDeck() {
   return shuffle(SAMPLE_TYPES.flatMap((type) => ['α', 'β'].flatMap((variant) => Array.from({ length: state.config.samplesPerType }, (_, index) => ({
     id: crypto.randomUUID(), type: type.id, typeLabel: type.label, variant,
-    code: `${type.prefix}-${String(index + 1).padStart(2, '0')}${variant}`,
+    code: `${type.prefix}-${String(index + 1).padStart(2, '0')}`,
     risk: index + 1, baseRisk: index + 1, sequenceRisk: index + 1,
   })))));
 }
@@ -173,6 +173,7 @@ function endgameAdjustment(player) {
 }
 
 function publicSample(sample, marketIsActive = false) {
+  if (!sample) return null;
   const visible = { ...sample };
   if (marketIsActive && visible.hostLock) { delete visible.locked; delete visible.hostLock; }
   if (marketIsActive && visible.hiddenType) return { id: visible.id, type: 'unknown', typeLabel: '機密', code: 'CLASSIFIED', risk: null, hiddenType: true };
@@ -219,12 +220,17 @@ function publicState() {
       status: market.status,
       winnerName: market.winnerId ? state.players[market.winnerId]?.name : null,
       supply: market.supply ? { id: market.supply.id, title: market.supply.title, description: market.supply.description } : null,
+      winningBid: market.winningBid || 0,
     })),
   };
 }
 
 function assignRoles() {
-  const players = shuffle(Object.values(state.players));
+  let players = shuffle(Object.values(state.players));
+  const designated = state.players[state.config.chiefPlayerId];
+  if (state.config.chiefPlayerId && !designated) throw new Error('指定的防疫督察已離開，請重新選擇。');
+  if (designated && players.length < 2) throw new Error('指定防疫督察至少需要兩位玩家。');
+  if (designated) players = [...players.filter((player) => player.id !== designated.id), designated];
   const evilCount = Math.ceil(players.length / 4);
   const evilRoles = shuffle(EVIL_ROLES);
   const goodRoles = shuffle(GOOD_ROLES);
@@ -240,7 +246,7 @@ function assignRoles() {
   });
   const good = players.filter((player) => player.faction === 'good');
   const evil = players.filter((player) => player.faction === 'evil');
-  if (good.length) { const chief = shuffle(good)[0]; chief.crown = 'chief-auditor'; chief.confirmed = true; }
+  if (good.length) (designated || shuffle(good)[0]).crown = 'chief-auditor';
   if (evil.length) shuffle(evil)[0].crown = 'records-manipulator';
 }
 
@@ -248,7 +254,7 @@ function hostState() {
   return {
     ...publicState(),
     markets: state.markets.map((market) => ({
-      id: market.id, sample: { ...market.sample }, pot: market.pot, status: market.status,
+      id: market.id, sample: market.sample ? { ...market.sample } : null, supply: market.supply, winningBid: market.winningBid || 0, pot: market.pot, status: market.status,
       winnerName: market.winnerId ? state.players[market.winnerId]?.name : null,
       smuggledBy: market.smuggledBy ? state.players[market.smuggledBy]?.name : null,
     })),
@@ -335,16 +341,20 @@ function startRound() {
   });
   state.phase = 'active';
   state.submissions = {};
-  state.markets = drawSamples(MARKET_COUNT).map((sample, index) => ({
-    id: index + 1, sample, pot: 0, status: 'active', winnerId: null,
-    supply: Math.random() < 0.08 ? drawSupply() : null,
+  state.marketPass = 0; state.sampleRoundBonusApplied = false;
+  const slotKinds = Array.from({ length: Math.min(MARKET_COUNT, state.deckInitialized ? state.deck.length : state.config.samplesPerType * 6) }, () => Math.random() < 0.08);
+  if (slotKinds.length && slotKinds.every(Boolean)) slotKinds[0] = false;
+  const drawn = drawSamples(slotKinds.filter((supply) => !supply).length);
+  state.markets = slotKinds.map((supply, index) => ({
+    id: index + 1, sample: supply ? null : drawn.shift(), pot: 0, status: 'active', winnerId: null,
+    supply: supply ? drawSupply() : null,
   }));
   Object.values(state.players).filter((player) => player.role === '假情報員' && player.pendingHiddenAll).forEach((player) => {
-    state.markets.forEach((market) => { market.sample.hiddenType = true; });
+    state.markets.filter((market) => market.sample).forEach((market) => { market.sample.hiddenType = true; });
     player.pendingHiddenAll = false;
   });
   Object.values(state.players).filter((player) => player.role === '黑市走私商' && player.pendingSmuggledSampleId).forEach((player) => {
-    const target = state.markets.find((market) => market.sample.id === player.pendingSmuggledSampleId);
+    const target = state.markets.find((market) => market.sample?.id === player.pendingSmuggledSampleId);
     if (target) target.smuggledBy = player.id;
     player.pendingSmuggledSampleId = null;
   });
@@ -397,12 +407,12 @@ function grantSample(player, market, outcomes = []) {
 
 function resolveSupplyAuctions(outcomes) {
   for (const market of state.markets) {
-    if (!market.supply) continue;
+    if (!market.supply || market.status !== 'active') continue;
     const bids = Object.entries(state.submissions)
       .map(([playerId, actions]) => ({ playerId, bid: Number(actions[`bid-${market.id}`] || 0) }))
       .filter((entry) => entry.bid > 0);
     if (!bids.length) {
-      if (market.status === 'sold') { outcomes.push(`${market.supply.title} 未獲競標，已由分配所回收`); market.supply = null; }
+      outcomes.push(`${market.supply.title} 未得標，保留至下一小回合`);
       continue;
     }
     const highest = Math.max(...bids.map((entry) => entry.bid));
@@ -410,16 +420,17 @@ function resolveSupplyAuctions(outcomes) {
     winner.resources -= highest;
     winner.inventory = [...(winner.inventory || []), { ...market.supply }];
     outcomes.push(`${winner.name} 以 ${highest} 點取得物資「${market.supply.title}」`);
-    market.supply = null;
+    market.status = 'sold'; market.winnerId = winner.id; market.winningBid = highest;
   }
 }
 
 function resolveMarketPass() {
   clearDecisionTimer();
   const outcomes = [];
-  const firstPass = state.markets.every((market) => market.pot === 0);
+  const firstPass = (state.marketPass || 0) === 0;
+  state.marketPass = (state.marketPass || 0) + 1;
   // A→E 依序判定；同一玩家在一個大回合最多收容兩份樣本。
-  for (const market of state.markets.filter((item) => item.status === 'active')) {
+  for (const market of state.markets.filter((item) => item.sample && item.status === 'active')) {
     const applicants = Object.entries(state.submissions)
       .filter(([playerId, actions]) => actions[market.id] === 'accept' && (state.players[playerId].roundReceivedCount || 0) < 2)
       .map(([id]) => id);
@@ -430,7 +441,7 @@ function resolveMarketPass() {
       if (market.smuggledBy && firstPass) { changeOutbreak(1, `黑市走私標記：${market.sample.code} 在首輪被收容`); state.players[market.smuggledBy].resources += 2; outcomes.push('走私標記在首輪成功流入，失控 +1'); }
     }
   }
-  const unsoldMarkets = state.markets.filter((market) => market.status === 'active');
+  const unsoldMarkets = state.markets.filter((market) => market.sample && market.status === 'active');
   if (unsoldMarkets.length) {
     let deducted = 0;
     Object.values(state.players).filter((player) => (player.roundReceivedCount || 0) === 0).forEach((player) => { player.resources -= 1; deducted += 1; });
@@ -446,19 +457,23 @@ function resolveMarketPass() {
     });
     if (deducted) outcomes.push(`${deducted} 點實驗室經費已依 A→H 順序平均分入滯留分配所`);
   }
-  if (state.sabotageArmedBy && firstPass && state.markets.some((market) => market.status === 'active')) {
-    state.markets.filter((market) => market.status === 'active').forEach((market) => {
+  if (state.sabotageArmedBy && firstPass && unsoldMarkets.length) {
+    unsoldMarkets.forEach((market) => {
       market.sample.risk += 30; market.sample.noReduction = true; market.sample.locked = true; market.sample.sabotaged = true;
     });
     outcomes.push('內部破壞生效：未收容樣本 +30，且不可減傷、不可消除');
   }
   if (firstPass) state.sabotageArmedBy = null;
   resolveSupplyAuctions(outcomes);
+  const sampleMarkets = state.markets.filter((market) => market.sample);
+  if (!state.sampleRoundBonusApplied && sampleMarkets.length && sampleMarkets.every((market) => market.status === 'sold')) {
+    state.sampleRoundBonusApplied = true;
+    if (firstPass) changeOutbreak(-2, '本大回合全部病原體樣本皆在第一小回合完成收容');
+    const evilWins = sampleMarkets.filter((market) => state.players[market.winnerId]?.faction === 'evil').length;
+    if (evilWins >= 3) changeOutbreak(1, `本大輪有 ${evilWins} 張樣本由非法研究集團收容`);
+  }
   state.submissions = {};
   if (state.markets.every((market) => market.status === 'sold')) {
-    if (firstPass) changeOutbreak(-2, '八張樣本皆在第一小回合完成收容');
-    const evilWins = state.markets.filter((market) => state.players[market.winnerId].faction === 'evil').length;
-    if (evilWins >= 3) changeOutbreak(1, `本大輪有 ${evilWins} 張樣本由非法研究集團收容`);
     if (state.deck.length === 0) { state.phase = 'between'; finalizeGame(); return; }
     state.phase = 'between';
     prepareNextRoundIntel();
@@ -489,7 +504,7 @@ function applyCollectionEffects(player, sample) {
   if (player.role === '免疫學家') reduction += 2;
   if (player.role === '病原體獵人' && sample.risk >= 25) reduction += 5;
   if (player.role === '研發天才' && Math.random() < 0.25) { sample.risk = 0; sample.reductionNote = '研發天才：風險歸零'; return; }
-  if (reduction) { sample.risk = Math.max(0, sample.risk - reduction); sample.reductionNote = `角色減傷 −${reduction}`; }
+  if (reduction) { const actual = Math.min(sample.risk, reduction); sample.risk = Math.max(0, sample.risk - reduction); sample.reductionNote = `${player.role}影響｜扣分減少 ${actual}`; }
 }
 
 function reportPlayer(reporterId, targetId) {
@@ -516,17 +531,18 @@ function submitActions(playerId, actions, bids = {}) {
   if (!state.players[playerId]) throw new Error('找不到玩家，請重新加入。');
   if (state.submissions[playerId]) throw new Error('你已提交本輪決策。');
   const activeMarkets = state.markets.filter((market) => market.status === 'active');
-  if (!actions || typeof actions !== 'object' || activeMarkets.some((market) => !['accept', 'decline'].includes(actions[market.id]))) {
+  if (!actions || typeof actions !== 'object' || activeMarkets.some((market) => market.sample && !['accept', 'decline'].includes(actions[market.id]))) {
     throw new Error('請為每一個尚未分配的樣本作出決定。');
   }
   const normalized = { ...actions };
   const totalBid = activeMarkets.reduce((sum, market) => {
     const bid = Number(bids[market.id] || 0);
+    if (bid && !market.supply) throw new Error('只有獨立物資可以競標。');
     if (!Number.isInteger(bid) || bid < 0) throw new Error('物資競標金額必須為非負整數。');
     normalized[`bid-${market.id}`] = bid;
     return sum + bid;
   }, 0);
-  if (totalBid > state.players[playerId].resources) throw new Error('所有物資競標的總額不能超過你的實驗室經費。');
+  if (totalBid > Math.max(0, state.players[playerId].resources)) throw new Error('所有物資競標的總額不能超過你的實驗室經費。');
   state.submissions[playerId] = normalized;
   if (Object.keys(state.submissions).length === Object.keys(state.players).length) resolveMarketPass();
   else state.notice = `已收到 ${Object.keys(state.submissions).length}／${Object.keys(state.players).length} 位實驗室的加密決策。`;
@@ -549,7 +565,7 @@ function useItem(playerId, itemInstanceId, target) {
   } else if (item.id === 'golden-containment') {
     if (state.phase !== 'active' || state.submissions[playerId]) throw new Error('優先接收許可只能在開放期間、且提交本輪決策前使用。');
     if ((player.roundReceivedCount || 0) >= 2) throw new Error('你本大回合已收容兩份樣本。');
-    const market = state.markets.find((entry) => entry.id === Number(target) && entry.status === 'active');
+    const market = state.markets.find((entry) => entry.sample && entry.id === Number(target) && entry.status === 'active');
     if (!market) throw new Error('請選擇仍開放的樣本轉運站。');
     grantSample(player, market, []);
     state.notice = `${player.name} 啟用了優先接收許可，直接收容 ${market.sample.code}。`;
@@ -611,7 +627,7 @@ function useSkill(playerId, marketId) {
     return;
   }
   if (state.phase !== 'active') throw new Error('技能只能在樣本轉運站開放期間使用。');
-  const market = state.markets.find((item) => item.id === Number(marketId) && item.status === 'active');
+  const market = state.markets.find((item) => item.sample && item.id === Number(marketId) && item.status === 'active');
   if (!market) throw new Error('這個樣本轉運站已結算，請選擇仍在開放中的樣本轉運站。');
   player.skillUses = player.skillUses || 0;
   const limits = { '變異工程師': 5, '黑市走私商': 3, '內部破壞者': 2, '假情報員': 2, '失控宿主': 4 };
@@ -619,7 +635,7 @@ function useSkill(playerId, marketId) {
   if (player.role === '變異工程師') { market.sample.risk += 10; market.sample.noReduction = true; market.sample.reductionNote = '變異：禁止減傷'; }
   if (player.role === '黑市走私商') throw new Error('走私商請在本回合結束後標記下回合預覽樣本。');
   if (player.role === '內部破壞者') {
-    if (!state.markets.every((item) => item.pot === 0)) throw new Error('內部破壞只能在第一小回合啟用。');
+    if (state.marketPass > 0) throw new Error('內部破壞只能在第一小回合啟用。');
     state.sabotageArmedBy = playerId;
   }
   if (player.role === '假情報員') throw new Error('假情報員請在本回合結束後，預先偽造下回合的樣本轉運站資訊。');
@@ -633,18 +649,21 @@ function resetGame() {
   Object.values(state.players).forEach((player) => { player.resources = INITIAL_RESOURCES; player.samples = []; player.role = null; player.faction = 'good'; player.reports = 0; player.reportUses = 0; player.revealed = false; player.confirmed = false; player.skillUses = 0; player.skillUsedRound = null; player.roundCollected = false; player.roundReceivedCount = 0; player.roundNaturalMutationCollected = 0; player.totalAcquired = 0; player.achievements = []; player.inventory = []; player.crown = null; player.lastEvidenceActionRound = null; player.pendingHiddenAll = false; player.pendingSmuggledSampleId = null; player.nextSmugglerPreview = null; });
   state.round = 0; state.phase = 'lobby'; state.markets = []; state.deck = []; state.supplyDeck = []; state.deckInitialized = false; state.submissions = {}; state.outbreak = 0; state.outbreakEvents = []; state.result = null; state.delayedEffects = []; state.evilMessages = []; state.sabotageArmedBy = null;
   state.revealAnnouncement = null;
+  state.config.chiefPlayerId = '';
   state.notice = '收容協議已重置，等待主持人啟動。';
 }
 
-function configureGame(samplesPerType, decisionSeconds = state.config.decisionSeconds) {
+function configureGame(samplesPerType, decisionSeconds = state.config.decisionSeconds, chiefPlayerId = '') {
   if (state.phase !== 'lobby') throw new Error('只能在身份發放前設定本場參數。');
   const playerCount = Object.keys(state.players).length;
   const sampleCount = Number(samplesPerType);
-  if (sampleCount !== 35) throw new Error('本版固定使用每種 1～35 編號的 α／β 雙樣本。');
+  if (!Number.isInteger(sampleCount) || sampleCount < 3 || sampleCount > 99) throw new Error('樣本最大編號必須是 3～99 的整數。');
   const seconds = Number(decisionSeconds);
   if (!Number.isInteger(seconds) || seconds < 10 || seconds > 600) throw new Error('每次決策秒數必須是 10 到 600 的整數。');
   state.config.samplesPerType = sampleCount;
   state.config.decisionSeconds = seconds;
+  if (chiefPlayerId && !state.players[chiefPlayerId]) throw new Error('找不到指定的防疫督察。');
+  state.config.chiefPlayerId = chiefPlayerId;
   const evilCount = Math.ceil(playerCount / 4);
   state.notice = `本場將依 ${playerCount} 位玩家自動分配 ${evilCount} 名非法研究集團成員；病毒、細菌、寄生蟲各 ${sampleCount} 個編號、α／β 各一份；每次決策 ${seconds} 秒。等待主持人發放身份。`;
 }
@@ -725,7 +744,7 @@ const server = http.createServer(async (request, response) => {
     if (request.method === 'POST' && url.pathname === '/api/skill') { const { playerId, marketId } = await readBody(request); useSkill(playerId, marketId); broadcast(); return json(response, 200, publicState()); }
     if (request.method === 'POST' && url.pathname === '/api/evil-message') { const { playerId, messageIndex } = await readBody(request); sendEvilQuickMessage(playerId, messageIndex); broadcast(); return json(response, 200, { ok: true }); }
     if (request.method === 'POST' && url.pathname === '/api/host/start') { requireHost(request); startRound(); broadcast(); return json(response, 200, publicState()); }
-    if (request.method === 'POST' && url.pathname === '/api/host/config') { requireHost(request); const { samplesPerType, decisionSeconds } = await readBody(request); configureGame(samplesPerType, decisionSeconds); broadcast(); return json(response, 200, publicState()); }
+    if (request.method === 'POST' && url.pathname === '/api/host/config') { requireHost(request); const { samplesPerType, decisionSeconds, chiefPlayerId } = await readBody(request); configureGame(samplesPerType, decisionSeconds, chiefPlayerId); broadcast(); return json(response, 200, publicState()); }
     if (request.method === 'POST' && url.pathname === '/api/host/force-resolve') { requireHost(request); forceMarketPass(); broadcast(); return json(response, 200, publicState()); }
     if (request.method === 'POST' && url.pathname === '/api/host/remove-player') { requireHost(request); const { playerId } = await readBody(request); removePlayer(playerId); broadcast(); return json(response, 200, publicState()); }
     if (request.method === 'POST' && url.pathname === '/api/host/end') { requireHost(request); if (state.phase === 'active') throw new Error('樣本轉運站尚未全部完成分配。'); return json(response, 200, publicState()); }
@@ -737,7 +756,7 @@ const server = http.createServer(async (request, response) => {
     let data = fs.readFileSync(file);
     if (filename === 'player.html') data = Buffer.from(data.toString().replace('</body>', '<script src="/identity.js"></script><script src="/report.js"></script><script src="/skills.js"></script><script src="/preview.js"></script><script src="/evil-chat.js"></script><script src="/items.js"></script><script src="/crown.js"></script></body>'));
     if (filename === 'host.html') data = Buffer.from(data.toString().replace('</body>', '<script src="/host-monitor.js"></script></body>'));
-    const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
+    const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.png': 'image/png' };
     response.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream' }); response.end(data);
   } catch (error) { json(response, 400, { error: error.message || '伺服器錯誤' }); }
 });
