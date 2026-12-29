@@ -7,7 +7,6 @@ function effectBadges(s){
   else if(s.noReduction)badges.push(['engineer','⌬','變異工程師影響','危險 +10 · 無法減傷']);
   if(s.hostLock)badges.push(['locked','⬡','失控宿主影響','樣本鎖定 · 無法處理']);
   else if(s.locked&&!s.sabotaged)badges.push(['locked','⬡','樣本鎖定','無法處理']);
-  if(s.reductionNote&&!s.noReduction)badges.push(['shield','⛨',s.reductionNote.split('｜')[0],s.reductionNote.split('｜')[1]||'危險已調整']);
   if(s.drugNeutralized)badges.push(['shield','✚',s.drugNote||'醫療物資','已中和 · 不計危險']);
   return badges.map(([style,icon,title,detail])=>`<div class="effect-badge ${style}"><span class="effect-icon">${icon}</span><span><b>${esc(title)}</b><small>${esc(detail)}</small></span></div>`).join('');
 }
