@@ -20,7 +20,7 @@
     if (!identity || identity.faction !== 'evil') { panel.hidden = true; return; }
     panel.hidden = false;
     const log = (identity.evilMessages || []).slice().reverse();
-    panel.innerHTML = `<h2>狂人陣營內部通訊</h2><p class="waiting">此區只有狂人陣營可見，研究員與投影幕不會收到內容。</p><div class="quick-message-grid">${quickMessages.map((text, index) => `<button class="choice" data-message="${index}">${text}</button>`).join('')}</div><div class="evil-log">${log.length ? log.map((message) => `<p><b>${esc(message.name)} 玩家（身份 ${esc(message.role)}）表示：</b>${esc(message.text)}</p>`).join('') : '<p class="waiting">尚無內部訊息。</p>'}</div>`;
+    panel.innerHTML = `<h2>非法研究集團內部通訊</h2><p class="waiting">此區只有非法研究集團可見，研究員與投影幕不會收到內容。</p><div class="quick-message-grid">${quickMessages.map((text, index) => `<button class="choice" data-message="${index}">${text}</button>`).join('')}</div><div class="evil-log">${log.length ? log.map((message) => `<p><b>${esc(message.name)} 玩家（身份 ${esc(message.role)}）表示：</b>${esc(message.text)}</p>`).join('') : '<p class="waiting">尚無內部訊息。</p>'}</div>`;
     panel.querySelectorAll('[data-message]').forEach((button) => {
       button.onclick = async () => {
         if (loading) return;
