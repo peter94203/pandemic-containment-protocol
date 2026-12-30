@@ -81,52 +81,143 @@ function drawSamples(count) {
 }
 
 function isExternallyResolved(sample) { return Boolean(sample.drugNeutralized || sample.specialEliminated); }
-function eliminationCandidates(samples) {
-  const candidates = [];
-  const sequenceLength = 3;
-  const crossTypeLength = 3;
-  for (const type of SAMPLE_TYPES) {
-    const cards = samples.filter((sample) => sample.type === type.id && !sample.locked && !isExternallyResolved(sample));
-    // 消除看的是樣本原始編號；減傷與變異只改變實際扣分，不改變連號／同數字判定。
-    const byRisk = new Map(cards.map((sample) => [sample.sequenceRisk ?? sample.baseRisk ?? sample.risk, sample]));
-    const risks = [...byRisk.keys()].sort((a, b) => a - b);
-    for (let start = 0; start < risks.length; start += 1) {
-      const run = [byRisk.get(risks[start])];
-      for (let index = start + 1; index < risks.length && risks[index] === risks[index - 1] + 1; index += 1) {
-        run.push(byRisk.get(risks[index]));
-        if (run.length >= sequenceLength) candidates.push([...run]);
+const eliminationCache = new WeakMap();
+const runStateGraphs = new Map();
+
+// A lane is an unfinished run of length 1 or 2, or a completed run (3+).
+// With the two-copy deck there are only ten possible lane-count states per type.
+function runStateGraph(capacity) {
+  if (runStateGraphs.has(capacity)) return runStateGraphs.get(capacity);
+  const states = [], indices = new Map();
+  for (let one = 0; one <= capacity; one += 1) {
+    for (let two = 0; two <= capacity - one; two += 1) {
+      for (let mature = 0; mature <= capacity - one - two; mature += 1) {
+        indices.set(`${one},${two},${mature}`, states.length);
+        states.push({ one, two, mature });
       }
     }
   }
-  const risks = [...new Set(samples.map((sample) => sample.sequenceRisk ?? sample.baseRisk ?? sample.risk))];
-  for (const risk of risks) {
-    const matching = SAMPLE_TYPES.map((type) => samples.find((sample) => sample.type === type.id && (sample.sequenceRisk ?? sample.baseRisk ?? sample.risk) === risk && !sample.locked && !isExternallyResolved(sample))).filter(Boolean);
-    if (matching.length >= crossTypeLength) {
-      if (crossTypeLength === 2) {
-        for (let left = 0; left < matching.length; left += 1) for (let right = left + 1; right < matching.length; right += 1) candidates.push([matching[left], matching[right]]);
-      } else candidates.push(matching);
+  const options = Array.from({ length: capacity + 1 }, (_, available) => states.map((previous) => {
+    const moves = [];
+    for (let keep = 0; keep <= previous.mature; keep += 1) {
+      const mandatory = previous.one + previous.two + keep;
+      for (let starts = 0; starts <= available - mandatory; starts += 1) {
+        const next = indices.get(`${starts},${previous.one},${previous.two + keep}`);
+        moves.push({ next, keep, starts, taken: mandatory + starts, completed: previous.two });
+      }
     }
-  }
-  return candidates;
+    return moves;
+  }));
+  const graph = { states, options, size: states.length };
+  runStateGraphs.set(capacity, graph);
+  return graph;
+}
+
+function betterElimination(saved, groups, count, previous) {
+  return !previous || saved > previous.saved || (saved === previous.saved &&
+    (groups > previous.groupCount || (groups === previous.groupCount && count > previous.count)));
 }
 
 function bestElimination(samples) {
-  const candidates = eliminationCandidates(samples);
-  let best = { saved: 0, ids: new Set(), groups: [] };
-  function search(index, used, saved, groups) {
-    if (index === candidates.length) {
-      if (saved > best.saved || (saved === best.saved && groups.length > best.groups.length)) best = { saved, ids: new Set(used), groups: [...groups] };
-      return;
-    }
-    search(index + 1, used, saved, groups);
-    const candidate = candidates[index];
-    if (candidate.some((sample) => used.has(sample.id))) return;
-    const next = new Set(used);
-    candidate.forEach((sample) => next.add(sample.id));
-    search(index + 1, next, saved + candidate.reduce((sum, sample) => sum + sample.risk, 0), [...groups, candidate]);
+  // Cache only the calculation. Return fresh sets/arrays because callers add
+  // externally cleared IDs, and item use can mutate a sample in place.
+  const signature = JSON.stringify(samples.map((sample) => [sample.id, sample.type,
+    sample.sequenceRisk ?? sample.baseRisk ?? sample.risk, sample.risk,
+    Boolean(sample.locked), Boolean(sample.drugNeutralized), Boolean(sample.specialEliminated)]));
+  const unpack = (cached) => {
+    const byId = new Map(samples.map((sample) => [sample.id, sample]));
+    const groups = cached.groups.map((ids) => ids.map((id) => byId.get(id)));
+    return { saved: cached.saved, ids: new Set(groups.flat().map((sample) => sample.id)), groups };
+  };
+  const cached = eliminationCache.get(samples);
+  if (cached?.signature === signature) return unpack(cached);
+
+  const buckets = new Map(), capacities = [0, 0, 0];
+  for (const sample of samples) {
+    const type = SAMPLE_TYPES.findIndex((entry) => entry.id === sample.type);
+    if (type < 0 || sample.locked || isExternallyResolved(sample)) continue;
+    // Runs and cross-type groups use the original number, never reduced damage.
+    const number = sample.sequenceRisk ?? sample.baseRisk ?? sample.risk;
+    if (!buckets.has(number)) buckets.set(number, [[], [], []]);
+    const cards = buckets.get(number)[type];
+    cards.push(sample);
+    capacities[type] = Math.max(capacities[type], cards.length);
   }
-  search(0, new Set(), 0, []);
-  return best;
+  if (!buckets.size) {
+    const result = { signature, saved: 0, groups: [] };
+    eliminationCache.set(samples, result);
+    return unpack(result);
+  }
+  for (const cards of buckets.values()) {
+    // Cards sharing type/number have identical eligibility, but may have
+    // different damage after skills. Prefer the highest actual damage.
+    cards.forEach((type) => type.sort((left, right) => right.risk - left.risk || String(left.id).localeCompare(String(right.id))));
+  }
+  const graphs = capacities.map(runStateGraph), stride = graphs[0].size;
+  const plane = stride * graphs[1].size;
+  const numbers = [...buckets.keys()].sort((left, right) => left - right);
+  const empty = [[], [], []];
+  const start = { saved: 0, groupCount: 0, count: 0, parent: null };
+  let frontier = new Map([[0, start]]);
+
+  // Sweep numbers instead of enumerating every physical-card combination.
+  // Incomplete runs must continue; mature runs may continue or end. Cross-type
+  // triples compete for the same physical copies at each number.
+  for (let number = numbers[0]; number <= numbers[numbers.length - 1]; number += 1) {
+    const cards = buckets.get(number) || empty;
+    const nextCards = buckets.get(number + 1) || empty;
+    const laterCards = buckets.get(number + 2) || empty;
+    const prefix = cards.map((type) => type.reduce((sums, sample) => [...sums, sums[sums.length - 1] + sample.risk], [0]));
+    const next = new Map();
+    for (const [packed, previous] of frontier) {
+      const old = [packed % stride, Math.floor(packed / stride) % graphs[1].size, Math.floor(packed / plane)];
+      const crossLimit = Math.min(...cards.map((type) => type.length));
+      for (let cross = 0; cross <= crossLimit; cross += 1) {
+        const moves = graphs.map((graph, type) => graph.options[cards[type].length - cross][old[type]].filter((move) => {
+          const status = graph.states[move.next];
+          return status.one + status.two <= nextCards[type].length && status.one <= laterCards[type].length;
+        }));
+        for (const a of moves[0]) for (const b of moves[1]) for (const c of moves[2]) {
+          const id = a.next + stride * b.next + plane * c.next;
+          const saved = previous.saved + prefix[0][cross + a.taken] + prefix[1][cross + b.taken] + prefix[2][cross + c.taken];
+          const groupCount = previous.groupCount + cross + a.completed + b.completed + c.completed;
+          const count = previous.count + cross * 3 + a.taken + b.taken + c.taken;
+          if (betterElimination(saved, groupCount, count, next.get(id))) {
+            next.set(id, { saved, groupCount, count, parent: previous, number, cross, moves: [a, b, c] });
+          }
+        }
+      }
+    }
+    frontier = next;
+  }
+  let best = null;
+  for (const candidate of frontier.values()) {
+    if (betterElimination(candidate.saved, candidate.groupCount, candidate.count, best)) best = candidate;
+  }
+  const steps = [];
+  for (let node = best; node?.parent; node = node.parent) steps.push(node);
+  steps.reverse();
+  const groups = [], open = [[], [], []];
+  for (const step of steps) {
+    const cards = buckets.get(step.number) || empty;
+    for (let copy = 0; copy < step.cross; copy += 1) groups.push(cards.map((type) => type[copy]));
+    step.moves.forEach((move, type) => {
+      const mandatory = open[type].filter((run) => run.age < 3);
+      const mature = open[type].filter((run) => run.age === 3).slice(0, move.keep);
+      const continued = [...mandatory, ...mature];
+      let used = step.cross;
+      for (const run of continued) {
+        run.cards.push(cards[type][used++]);
+        if (run.age === 2) groups.push(run.cards);
+        run.age = Math.min(3, run.age + 1);
+      }
+      for (let copy = 0; copy < move.starts; copy += 1) continued.push({ age: 1, cards: [cards[type][used++]] });
+      open[type] = continued;
+    });
+  }
+  const result = { signature, saved: best.saved, groups: groups.map((group) => group.map((sample) => sample.id)) };
+  eliminationCache.set(samples, result);
+  return unpack(result);
 }
 
 function resolvedSampleIds(player) {
