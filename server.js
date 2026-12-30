@@ -7,6 +7,44 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST_KEY = process.env.HOST_KEY || '';
 const PUBLIC = path.join(__dirname, 'public');
 const clients = new Set();
+const playerSessions = new Map();
+const recoveryCodes = new Map();
+const recoveryAttempts = new Map();
+const PLAYER_ROUTES = new Set(['/api/identity','/api/preview','/api/submit','/api/confirm','/api/report','/api/use-item','/api/crown-action','/api/skill','/api/evil-message']);
+
+function issueRecoveryCode(playerId, now = Date.now()) {
+  if (!state.players[playerId]) throw new Error('找不到這位玩家。');
+  for (const [code, entry] of recoveryCodes) {
+    if (entry.playerId === playerId || entry.expiresAt <= now) recoveryCodes.delete(code);
+  }
+  let code;
+  do { code = crypto.randomBytes(6).toString('hex').toUpperCase(); } while (recoveryCodes.has(code));
+  const expiresAt = now + 5 * 60 * 1000;
+  recoveryCodes.set(code, { playerId, expiresAt });
+  return { code: code.match(/.{4}/g).join('-'), expiresAt, name: state.players[playerId].name };
+}
+
+function recoverPlayer(input, now = Date.now()) {
+  const code = String(input || '').replace(/[\s-]/g, '').toUpperCase();
+  const entry = recoveryCodes.get(code);
+  if (!entry || entry.expiresAt <= now || !state.players[entry.playerId]) {
+    if (entry) recoveryCodes.delete(code);
+    throw new Error('恢復碼不正確或已過期，請向主持人索取新的恢復碼。');
+  }
+  recoveryCodes.delete(code);
+  const token = crypto.randomBytes(32).toString('hex');
+  playerSessions.set(entry.playerId, token);
+  return { id: entry.playerId, token, name: state.players[entry.playerId].name };
+}
+
+function requirePlayer(request, playerId) {
+  const token = playerSessions.get(playerId);
+  if (!state.players[playerId] || !token || request.headers['x-player-token'] !== token) {
+    const error = new Error('玩家連線已失效，請使用主持人提供的恢復碼重新連線。');
+    error.status = 401;
+    throw error;
+  }
+}
 const SAMPLE_TYPES = [
   { id: 'virus', label: '病毒', prefix: 'V' },
   { id: 'bacteria', label: '細菌', prefix: 'B' },
@@ -743,6 +781,7 @@ function useSkill(playerId, marketId) {
 }
 
 function resetGame() {
+  recoveryCodes.clear(); recoveryAttempts.clear();
   clearDecisionTimer();
   Object.values(state.players).forEach((player) => { player.resources = INITIAL_RESOURCES; player.samples = []; player.role = null; player.faction = 'good'; player.reports = 0; player.reportUses = 0; player.revealed = false; player.confirmed = false; player.skillUses = 0; player.skillUsedRound = null; player.roundCollected = false; player.roundReceivedCount = 0; player.passReceivedCount = 0; player.roundNaturalMutationCollected = 0; player.totalAcquired = 0; player.achievements = []; player.inventory = []; player.crown = null; player.lastEvidenceActionRound = null; player.pendingHiddenAll = false; player.pendingSmuggledSampleId = null; player.nextSmugglerPreview = null; });
   state.round = 0; state.phase = 'lobby'; state.markets = []; state.deck = []; state.supplyDeck = []; state.deckInitialized = false; state.submissions = {}; state.outbreak = 0; state.outbreakEvents = []; state.result = null; state.delayedEffects = []; state.evilMessages = []; state.sabotageArmedBy = null;
@@ -785,6 +824,8 @@ function removePlayer(playerId) {
   const player = state.players[playerId];
   if (!player) throw new Error('這位玩家已不存在。');
   delete state.players[playerId];
+  playerSessions.delete(playerId);
+  for (const [code, entry] of recoveryCodes) if (entry.playerId === playerId) recoveryCodes.delete(code);
   if (state.phase === 'identity') {
     const confirmed = Object.values(state.players).filter((item) => item.confirmed).length;
     state.notice = `已移除 ${player.name}。已確認 ${confirmed}／${Object.keys(state.players).length} 位玩家身份。`;
@@ -814,13 +855,15 @@ function finalizeGame(force = false) {
 }
 
 function readBody(request) {
-  return new Promise((resolve, reject) => {
+  if (request.bodyPromise) return request.bodyPromise;
+  request.bodyPromise = new Promise((resolve, reject) => {
     let body = '';
     request.on('data', (chunk) => { body += chunk; if (body.length > 100000) reject(new Error('資料過大')); });
     request.on('end', () => { try { resolve(body ? JSON.parse(body) : {}); } catch { reject(new Error('資料格式錯誤')); } });
   });
+  return request.bodyPromise;
 }
-function json(response, status, payload) { response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); response.end(JSON.stringify(payload)); }
+function json(response, status, payload) { response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); response.end(JSON.stringify(payload)); }
 function requireHost(request) { if (HOST_KEY && request.headers['x-host-key'] !== HOST_KEY) throw new Error('主持人密鑰不正確。'); }
 
 const server = http.createServer(async (request, response) => {
@@ -833,6 +876,23 @@ const server = http.createServer(async (request, response) => {
     }
     if (url.pathname === '/api/state') return json(response, 200, publicState());
     if (url.pathname === '/api/host/state') { requireHost(request); return json(response, 200, hostState()); }
+    if (request.method === 'POST' && PLAYER_ROUTES.has(url.pathname)) {
+      const body = await readBody(request); requirePlayer(request, body.playerId);
+    }
+    if (request.method === 'POST' && url.pathname === '/api/host/recovery-code') {
+      requireHost(request);
+      const { playerId } = await readBody(request);
+      return json(response, 200, issueRecoveryCode(playerId));
+    }
+    if (request.method === 'POST' && url.pathname === '/api/recover') {
+      const now = Date.now(), address = request.socket.remoteAddress || 'unknown';
+      for (const [key, entry] of recoveryAttempts) if (entry.until <= now) recoveryAttempts.delete(key);
+      const attempt = recoveryAttempts.get(address) || { count: 0, until: now + 60000 };
+      if (++attempt.count > 30) { const error = new Error('嘗試次數過多，請稍候一分鐘再試。'); error.status = 429; throw error; }
+      recoveryAttempts.set(address, attempt);
+      const { code } = await readBody(request);
+      return json(response, 200, recoverPlayer(code));
+    }
     if (request.method === 'POST' && url.pathname === '/api/identity') { const { playerId } = await readBody(request); return json(response, 200, identityView(playerId)); }
     if (request.method === 'POST' && url.pathname === '/api/preview') { const { playerId } = await readBody(request); return json(response, 200, previewView(playerId)); }
     if (request.method === 'POST' && url.pathname === '/api/join') {
@@ -840,7 +900,8 @@ const server = http.createServer(async (request, response) => {
       const { name } = await readBody(request); const clean = String(name || '').trim().slice(0, 16);
       if (!clean) throw new Error('請輸入玩家名稱。');
       const id = crypto.randomUUID(); state.players[id] = { id, name: clean, resources: INITIAL_RESOURCES, samples: [], totalAcquired: 0, achievements: [] };
-      broadcast(); return json(response, 201, { id });
+      const token = crypto.randomBytes(32).toString('hex'); playerSessions.set(id, token);
+      broadcast(); return json(response, 201, { id, token });
     }
     if (request.method === 'POST' && url.pathname === '/api/submit') {
       const { playerId, actions, bids } = await readBody(request); submitActions(playerId, actions, bids); broadcast(); return json(response, 200, publicState());
@@ -870,9 +931,9 @@ const server = http.createServer(async (request, response) => {
     if (filename === 'player.html') data = Buffer.from(data.toString().replace('</body>', '<script src="/identity.js"></script><script src="/report.js"></script><script src="/skills.js"></script><script src="/preview.js"></script><script src="/evil-chat.js"></script><script src="/items.js"></script><script src="/crown.js"></script></body>'));
     if (filename === 'host.html') data = Buffer.from(data.toString().replace('</body>', '<script src="/host-monitor.js"></script></body>'));
     const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.png': 'image/png' };
-    response.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream' }); response.end(data);
-  } catch (error) { json(response, 400, { error: error.message || '伺服器錯誤' }); }
+    response.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' }); response.end(data);
+  } catch (error) { json(response, error.status || 400, { error: error.message || '伺服器錯誤' }); }
 });
 
 if (require.main === module) server.listen(PORT, '0.0.0.0', () => console.log(`P.A.N.D.E.M.I.C. running on http://localhost:${PORT}`));
-module.exports = { state, calculateScore, endgameAdjustment, startRound, submitActions, resetGame, bestElimination, confirmIdentity, finalizeGame, configureGame, useSkill, removePlayer, previewView, forceMarketPass, sendEvilQuickMessage, useItem, useCrownAction };
+module.exports = { server, state, calculateScore, endgameAdjustment, startRound, submitActions, resetGame, bestElimination, confirmIdentity, finalizeGame, configureGame, useSkill, removePlayer, previewView, forceMarketPass, sendEvilQuickMessage, useItem, useCrownAction };

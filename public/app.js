@@ -1,4 +1,21 @@
 const $ = (selector) => document.querySelector(selector);
+// All player modules share the same per-tab credential, including private identity requests.
+const originalFetch = window.fetch.bind(window);
+window.fetch = async function(input, options = {}) {
+  const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+  const isPlayerRequest = url.origin === location.origin && /^\/api\/(identity|preview|submit|confirm|report|use-item|crown-action|skill|evil-message)$/.test(url.pathname);
+  if (isPlayerRequest) {
+    const headers = new Headers(options.headers);
+    headers.set('X-Player-Token', sessionStorage.getItem('pandemic-player-token') || '');
+    options = { ...options, headers };
+  }
+  const response = await originalFetch(input, options);
+  if (isPlayerRequest && response.status === 401 && sessionStorage.getItem('pandemic-player-id')) {
+    sessionStorage.removeItem('pandemic-player-id'); sessionStorage.removeItem('pandemic-player-token');
+    location.replace('/player.html?recover=1');
+  }
+  return response;
+};
 const liveSubscribers = [];
 let liveConnection = null, lastLiveEvent = null;
 function sharedEvents(){
